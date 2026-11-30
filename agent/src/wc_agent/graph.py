@@ -224,6 +224,7 @@ def build_workflow(
                 "phase": "observe",
                 "observation_id": obs.get("observation_id"),
                 "frame_id": obs.get("frame_id"),
+                "image_id": obs.get("image_id"),
                 "screen_generation": obs.get("screen_generation"),
                 "width": obs.get("width"),
                 "height": obs.get("height"),
@@ -248,8 +249,13 @@ def build_workflow(
             "2. If allow_hid is false, NEVER call propose_action; use only observed device/screen facts and call finish_task or abort_task.\n"
             "3. Never fabricate OCR text when ocr_status is 'not_evaluated'.\n"
             "4. Never retry if last_execution_status is 'UNKNOWN'.\n"
+            "5. Always inspect step_count and history first: if a prior 'act' step already performed the requested action and latest_observation shows the expected postcondition (e.g. COMPLETED), call finish_task immediately instead of searching again for the pre-action button (which may be occluded by the mouse cursor).\n"
         )
         obs = state.get("latest_observation") or {}
+        raw_words = list(obs.get("ocr_words") or [])
+        filtered_words = [
+            w for w in raw_words if float(w.get("confidence", 0.0)) >= 30.0
+        ][:150]
         obs_summary = {
             "observation_id": obs.get("observation_id"),
             "frame_id": obs.get("frame_id"),
@@ -262,7 +268,8 @@ def build_workflow(
             "ocr_status": obs.get("ocr_status"),
             "ocr_engine": obs.get("ocr_engine"),
             "ocr_detail": obs.get("ocr_detail"),
-            "ocr_words": (obs.get("ocr_words") or [])[:40],
+            "ocr_text_tokens": [w.get("text") for w in filtered_words if w.get("text")],
+            "ocr_words": filtered_words,
         }
         context_payload = {
             "goal": state["goal"],
@@ -440,6 +447,7 @@ def build_workflow(
                     "phase": "reobserve",
                     "observation_id": obs.get("observation_id"),
                     "frame_id": obs.get("frame_id"),
+                    "image_id": obs.get("image_id"),
                     "screen_generation": obs.get("screen_generation"),
                     "changed_ratio": obs.get("changed_ratio"),
                     "stable": obs.get("stable"),
