@@ -1,5 +1,5 @@
 use std::time::{Duration, Instant};
-use windows_control::{HidController, ScreenCapture, ocr, task, validation};
+use windows_control::{ocr, task, validation, HidController, ScreenCapture};
 
 fn main() {
     if let Err(error) = run() {
@@ -27,6 +27,37 @@ fn run() -> Result<(), String> {
     if command == "--help" || command == "help" {
         usage();
         return Ok(());
+    }
+    if command == "serve-mock" {
+        if args.len() != 2 {
+            return Err("Usage: serve-mock <bind-addr> (e.g. 127.0.0.1:18080)".into());
+        }
+        let (service, _) = windows_control::actuator::ActuatorService::new_mock(1920, 1080);
+        let api_key = std::env::var("ACTUATOR_API_KEY").ok();
+        return windows_control::actuator_http::serve_blocking(
+            &args[1],
+            std::sync::Arc::new(service),
+            api_key,
+        );
+    }
+    if command == "serve" {
+        if args.len() != 2 {
+            return Err("Usage: serve <bind-addr> (e.g. 0.0.0.0:18080)".into());
+        }
+        let device_id =
+            std::env::var("ACTUATOR_DEVICE_ID").unwrap_or_else(|_| "rpi-actuator-01".into());
+        let service = windows_control::actuator::ActuatorService::new_real(
+            device_id,
+            "/dev/video0",
+            "/dev/hidg0",
+            "/dev/hidg1",
+        );
+        let api_key = std::env::var("ACTUATOR_API_KEY").ok();
+        return windows_control::actuator_http::serve_blocking(
+            &args[1],
+            std::sync::Arc::new(service),
+            api_key,
+        );
     }
     if command == "explore-browser" {
         if args.len() != 3 {
@@ -298,6 +329,12 @@ fn usage() {
     );
     println!(
         "windows_control focus-address\nwindows_control local-app\n  Open Edge first; focus-address, recapture/verify focus, then local-app.\n  Runs the embedded HTML locally as a data URL; no web server is used.\n"
+    );
+    println!(
+        "windows_control serve-mock <bind-addr>\n  Run HTTP Actuator API with MOCK hardware backend (no physical devices).\n"
+    );
+    println!(
+        "windows_control serve <bind-addr>\n  Run HTTP Actuator API with REAL /dev/video0 and /dev/hidg* backend.\n"
     );
     println!(
         "windows_control observe\nwindows_control click <target-word> <expected-new-word> [timeout-seconds]\nwindows_control open-url <url> <expected-new-word> [timeout-seconds]\nwindows_control save-page <new-absolute-html-path> <expected-new-word> [timeout-seconds]\n\nobserve captures/OCRs without HID. Actions execute once, then validate a new screen.\nMatching is exact, case-sensitive, confidence >= 70. Never retries the action."
