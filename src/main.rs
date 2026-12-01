@@ -1,5 +1,5 @@
 use std::time::{Duration, Instant};
-use windows_control::{ocr, task, validation, HidController, ScreenCapture};
+use windows_control::{HidController, ScreenCapture, ocr, task, validation};
 
 fn main() {
     if let Err(error) = run() {
@@ -8,7 +8,8 @@ fn main() {
     }
 }
 
-fn connect_rerun(url: impl Into<String>) -> Option<rerun::RecordingStream> {
+#[cfg(feature = "rerun-logging")]
+fn connect_rerun(url: impl Into<String>) -> Option<windows_control::exploration_web::RerunHandle> {
     let rec = rerun::RecordingStreamBuilder::new("windows_control")
         .connect_grpc_opts(url)
         .inspect_err(|err| {
@@ -16,6 +17,11 @@ fn connect_rerun(url: impl Into<String>) -> Option<rerun::RecordingStream> {
         })
         .ok();
     rec
+}
+
+#[cfg(not(feature = "rerun-logging"))]
+fn connect_rerun(_url: impl Into<String>) -> Option<windows_control::exploration_web::RerunHandle> {
+    None
 }
 
 fn run() -> Result<(), String> {

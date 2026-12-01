@@ -35,6 +35,7 @@ impl ScreenCapture {
         thread::sleep(Duration::from_millis(1500));
         Ok(())
     }
+
     // 캡처하고 있는 화면의 해상도 감지
     pub fn detect_resolution(device_path: &str) -> Result<(u16, u16), String> {
         let output = Command::new("timeout")
@@ -140,47 +141,6 @@ impl ScreenCapture {
         }
         Ok(output.stdout)
     }
-
-    // // 현재 화면을 캡처하여 지정된 경로에 jpg로 저장하고 파일 크기를 반환
-    // pub fn capture_to_file(&self, output_path: &str) -> Result<usize, String> {
-    //     let fmt_arg = format!("--set-fmt-video=width={},height={},pixelformat=MJPG", self.width, self.height);
-    //     let device_arg = format!("--device={}", self.device_path);
-    //     let stream_to_arg = format!("--stream-to={}", output_path);
-
-    //     // v4l2-ctl 실행
-    //     // --stream-skip = 4: 저장된 과거 프레임 4장 버림
-    //     // --stream-count = 1: 딱 1장만 촬영
-    //     let output = Command::new("timeout")
-    //         .arg("3s")
-    //         .arg("v4l2-ctl")
-    //         .arg(&device_arg)
-    //         .arg(&fmt_arg)
-    //         .arg("--stream-mmap=4")
-    //         .arg("--stream-skip=4")
-    //         .arg("--stream-count=1")
-    //         .arg(&stream_to_arg)
-    //         .output()
-    //         .map_err(|e| format!("Fail to execute v412-ctl: {}", e))?;
-
-    //     if !output.status.success() {
-    //         let err_msg = String::from_utf8_lossy(&output.stderr);
-    //         return Err(format!("Display Capture Error: {}", err_msg));
-    //     }
-    //     else {
-    //         println!("Status: OK")
-    //     }
-
-    //     let metadata = fs::metadata(output_path)
-    //         .map_err(|e| format!("Cant' find image: {}", e))?;
-    //     let file_size = metadata.len() as usize;
-    //     if file_size == 0{
-    //         return  Err("No response from Capture Board (Zero byte size error)".to_string());
-    //     }
-
-    //     println!("Capture Complete: {} ({} Bytes)", output_path, file_size);
-    //     Ok(file_size)
-
-    // }
 
     pub fn capture_image(&self) -> Result<RgbImage, String> {
         let raw = self.capture_raw()?;

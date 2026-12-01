@@ -1,0 +1,8 @@
+[package]
+name = "actuator-runtime"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+actuator-core = { path = "../actuator-core" }
+actuator-api = { path = "../actuator-api" }

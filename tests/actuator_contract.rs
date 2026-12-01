@@ -1,9 +1,9 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use windows_control::actuator::{
-    parse_key_press, ActionStep, ActuatorService, CommandRequest, EnvironmentLabel,
+    ActionStep, ActuatorService, CommandRequest, EnvironmentLabel, parse_key_press,
 };
 use windows_control::actuator_http::{parse_json, spawn_server};
 
@@ -14,11 +14,7 @@ fn sample_click_cmd(command_id: &str, lease_id: &str, expected_gen: u64) -> Comm
         expected_screen_generation: Some(expected_gen),
         capture_before: true,
         capture_after: true,
-        actions: vec![ActionStep::MouseClick {
-            x: 960,
-            y: 540,
-            button: 0x01,
-        }],
+        actions: vec![ActionStep::mouse_click(960, 540, 0x01)],
     }
 }
 
@@ -193,14 +189,8 @@ fn prevalidation_rejects_unsupported_text_and_oob_coords_without_sending_hid() {
         capture_before: true,
         capture_after: true,
         actions: vec![
-            ActionStep::MouseClick {
-                x: 100,
-                y: 100,
-                button: 0x01,
-            },
-            ActionStep::KeyboardType {
-                text: "abc한글".into(),
-            },
+            ActionStep::mouse_click(100, 100, 0x01),
+            ActionStep::keyboard_type_ascii("abc한글"),
         ],
     };
     let err = svc.execute_command(bad_text).unwrap_err();
@@ -214,7 +204,7 @@ fn prevalidation_rejects_unsupported_text_and_oob_coords_without_sending_hid() {
         expected_screen_generation: Some(1),
         capture_before: true,
         capture_after: true,
-        actions: vec![ActionStep::MouseMove { x: 1920, y: 540 }],
+        actions: vec![ActionStep::mouse_move(1920, 540)],
     };
     let err = svc.execute_command(bad_coord).unwrap_err();
     assert_eq!(err.status_code, 400);
@@ -243,7 +233,7 @@ fn duplicate_command_id_is_idempotent_and_conflict_on_mismatch() {
     );
 
     let mut modified = sample_click_cmd("cmd-dup", &lease.lease_id, 1);
-    modified.actions = vec![ActionStep::MouseMove { x: 200, y: 200 }];
+    modified.actions = vec![ActionStep::mouse_move(200, 200)];
     let conflict = svc.execute_command(modified).unwrap_err();
     assert_eq!(conflict.status_code, 409);
     assert_eq!(conflict.error_code, "IDEMPOTENCY_CONFLICT");
@@ -366,4 +356,110 @@ fn http_round_trip_with_api_key_and_image_download() {
 
     stop_flag.store(true, Ordering::Relaxed);
     handle.join().unwrap();
+}
+
+#[test]
+fn normalized_and_relative_coords_resolve_and_reject_oob() {
+    use windows_control::actuator::PointTarget;
+    let (svc, mock_state) = ActuatorService::new_mock(1920, 1080);
+    let lease = svc
+        .control_lease("acquire", Some("agent-coord"), None, Some(60))
+        .unwrap()
+        .unwrap();
+
+    let norm_cmd = CommandRequest {
+        command_id: "cmd-norm".into(),
+        lease_id: lease.lease_id.clone(),
+        expected_screen_generation: Some(1),
+        capture_before: false,
+        capture_after: false,
+        actions: vec![
+            ActionStep::MouseMove {
+                target: PointTarget::Normalized { x: 0.5, y: 0.5 },
+            },
+            ActionStep::MouseMove {
+                target: PointTarget::Relative { dx: 120, dy: -60 },
+            },
+        ],
+    };
+    let rec = svc.execute_command(norm_cmd).unwrap();
+    assert_eq!(rec.execution_status, "SUCCEEDED");
+    let st = mock_state.lock().unwrap();
+    assert_eq!(st.last_move, Some((1080, 480)));
+    assert_eq!(st.hid_events, vec!["MOVE 960 540", "MOVE 1080 480"]);
+    drop(st);
+
+    let bad_rel = CommandRequest {
+        command_id: "cmd-rel-oob".into(),
+        lease_id: lease.lease_id,
+        expected_screen_generation: Some(1),
+        capture_before: false,
+        capture_after: false,
+        actions: vec![ActionStep::MouseMove {
+            target: PointTarget::Relative { dx: -2000, dy: 0 },
+        }],
+    };
+    let err = svc.execute_command(bad_rel).unwrap_err();
+    assert_eq!(err.status_code, 400);
+    assert_eq!(err.error_code, "VALIDATION_ERROR");
+    assert_eq!(mock_state.lock().unwrap().hid_events.len(), 2);
+}
+
+#[test]
+fn korean_2bulsik_typing_and_extended_keys() {
+    use windows_control::actuator::{ImeToggle, InitialIme, KeyboardLayout};
+    let (svc, mock_state) = ActuatorService::new_mock(1920, 1080);
+    let lease = svc
+        .control_lease("acquire", Some("agent-ko"), None, Some(60))
+        .unwrap()
+        .unwrap();
+
+    // Extended key_press variants
+    assert_eq!(parse_key_press("f1", &[]).unwrap(), (0, 58));
+    assert_eq!(
+        parse_key_press("delete", &["ctrl".into()]).unwrap(),
+        (0x01, 76)
+    );
+    assert_eq!(parse_key_press("home", &[]).unwrap(), (0, 74));
+    assert_eq!(parse_key_press("ralt", &[]).unwrap(), (0x40, 0));
+    assert_eq!(parse_key_press("hangul", &[]).unwrap(), (0, 0x90));
+
+    // Reject unsupported emoji upfront before sending anything
+    let bad = CommandRequest {
+        command_id: "cmd-ko-bad".into(),
+        lease_id: lease.lease_id.clone(),
+        expected_screen_generation: Some(1),
+        capture_before: false,
+        capture_after: false,
+        actions: vec![ActionStep::KeyboardType {
+            text: "안녕🚀".into(),
+            layout: KeyboardLayout::Korean2Bulsik,
+            ime_toggle: ImeToggle::RightAlt,
+            initial_ime: InitialIme::English,
+        }],
+    };
+    let err = svc.execute_command(bad).unwrap_err();
+    assert_eq!(err.status_code, 400);
+    assert!(mock_state.lock().unwrap().hid_events.is_empty());
+
+    let ok = CommandRequest {
+        command_id: "cmd-ko-ok".into(),
+        lease_id: lease.lease_id,
+        expected_screen_generation: Some(1),
+        capture_before: false,
+        capture_after: false,
+        actions: vec![ActionStep::KeyboardType {
+            text: "가 a".into(),
+            layout: KeyboardLayout::Korean2Bulsik,
+            ime_toggle: ImeToggle::RightAlt,
+            initial_ime: InitialIme::English,
+        }],
+    };
+    let rec = svc.execute_command(ok).unwrap();
+    assert_eq!(rec.execution_status, "SUCCEEDED");
+    let st = mock_state.lock().unwrap();
+    assert_eq!(st.typed_count, 3);
+    assert_eq!(st.last_key_strokes.first(), Some(&(0x40, 0)));
+    assert!(st.hid_events[0].starts_with("TYPE 3 chars"));
+    assert!(!st.hid_events[0].contains('가'));
 }

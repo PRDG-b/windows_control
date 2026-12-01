@@ -1,11 +1,30 @@
+[workspace]
+members = [
+    ".",
+    "crates/actuator-hid",
+    "crates/actuator-capture",
+    "crates/actuator-core",
+    "crates/actuator-api",
+    "crates/actuator-runtime",
+]
+resolver = "3"
+
 [package]
 name = "windows_control"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+default = []
+rerun-logging = ["dep:rerun"]
+
 [dependencies]
+actuator-hid = { path = "crates/actuator-hid" }
+actuator-capture = { path = "crates/actuator-capture" }
+actuator-core = { path = "crates/actuator-core" }
+actuator-api = { path = "crates/actuator-api" }
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
-rerun = { version = "=0.43.2", default-features = false, features = ["sdk"] }
+rerun = { version = "=0.43.2", default-features = false, features = ["sdk"], optional = true }
 uuid = { version = "1.29.3", features = ["v4"] }
 
 [profile.dev.package."*"]

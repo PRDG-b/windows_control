@@ -1,11 +1,11 @@
 //! Sensor + Actuator core service and hardware abstractions (RPI-ACT-SDD-001).
 
-use crate::capture::ScreenCapture;
-use crate::execution::InputGuard;
-use crate::helper;
-use crate::hid::HidController;
-use crate::ocr::{self, TextBox};
-use image::imageops::{crop_imm, resize, FilterType};
+use actuator_capture::capture::ScreenCapture;
+use actuator_capture::ocr::{self, TextBox};
+use actuator_hid::controller::HidController;
+use actuator_hid::guard::InputGuard;
+use actuator_hid::hangul::{KeyStroke, encode_text};
+use image::imageops::{FilterType, crop_imm, resize};
 use image::{ImageFormat, Rgb, RgbImage};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
@@ -14,6 +14,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
+
+pub use actuator_hid::keymap::parse_key_press;
+pub use actuator_hid::{ImeToggle, InitialIme, KeyboardLayout, PointTarget};
 
 const RING_BUFFER_CAPACITY: usize = 16;
 const MAX_WAIT_MS: u64 = 5_000;
@@ -136,19 +139,20 @@ pub struct ObservationResult {
     pub ocr_detail: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ActionStep {
     MouseMove {
-        x: u16,
-        y: u16,
+        target: PointTarget,
     },
     MouseClick {
-        x: u16,
-        y: u16,
+        target: PointTarget,
         button: u8,
     },
     KeyboardType {
         text: String,
+        layout: KeyboardLayout,
+        ime_toggle: ImeToggle,
+        initial_ime: InitialIme,
     },
     KeyboardPress {
         modifier: u8,
@@ -161,13 +165,47 @@ pub enum ActionStep {
 }
 
 impl ActionStep {
+    pub fn mouse_move(x: u16, y: u16) -> Self {
+        Self::MouseMove {
+            target: PointTarget::Pixel { x, y },
+        }
+    }
+
+    pub fn mouse_click(x: u16, y: u16, button: u8) -> Self {
+        Self::MouseClick {
+            target: PointTarget::Pixel { x, y },
+            button,
+        }
+    }
+
+    pub fn keyboard_type_ascii(text: impl Into<String>) -> Self {
+        Self::KeyboardType {
+            text: text.into(),
+            layout: KeyboardLayout::Ascii,
+            ime_toggle: ImeToggle::None,
+            initial_ime: InitialIme::English,
+        }
+    }
+
     fn canonical_tag(&self) -> String {
         match self {
-            Self::MouseMove { x, y } => format!("move:{x}:{y}"),
-            Self::MouseClick { x, y, button } => format!("click:{x}:{y}:{button}"),
-            Self::KeyboardType { text } => {
-                format!("type:{}:{}", text.len(), fnv1a64(text.as_bytes()))
+            Self::MouseMove { target } => format!("move:{}", target.canonical_tag()),
+            Self::MouseClick { target, button } => {
+                format!("click:{}:{button}", target.canonical_tag())
             }
+            Self::KeyboardType {
+                text,
+                layout,
+                ime_toggle,
+                initial_ime,
+            } => format!(
+                "type:{}:{}:{}:{}:{}",
+                layout.as_str(),
+                ime_toggle.as_str(),
+                initial_ime.as_str(),
+                text.len(),
+                fnv1a64(text.as_bytes())
+            ),
             Self::KeyboardPress {
                 modifier,
                 key_code,
@@ -265,7 +303,8 @@ pub trait ScreenSource: Send {
 pub trait HidSink: Send {
     fn move_to(&mut self, width: u16, height: u16, x: u16, y: u16) -> Result<(), String>;
     fn click(&mut self, width: u16, height: u16, x: u16, y: u16, button: u8) -> Result<(), String>;
-    fn type_text(&mut self, text: &str) -> Result<(), String>;
+    fn send_key_sequence(&mut self, strokes: &[KeyStroke], char_count: usize)
+    -> Result<(), String>;
     fn send_key(&mut self, modifier: u8, key_code: u8) -> Result<(), String>;
     fn release_all(&mut self) -> Result<(), String>;
 }
@@ -282,6 +321,7 @@ pub struct MockDeviceState {
     pub key_presses: usize,
     pub release_calls: usize,
     pub hid_events: Vec<String>,
+    pub last_key_strokes: Vec<(u8, u8)>,
     pub mock_ocr_words: Vec<TextBox>,
     cached_revision: Option<(u64, u16, u16)>,
     cached_jpeg: Vec<u8>,
@@ -301,6 +341,7 @@ impl MockDeviceState {
             key_presses: 0,
             release_calls: 0,
             hid_events: Vec::new(),
+            last_key_strokes: Vec::new(),
             mock_ocr_words: Vec::new(),
             cached_revision: None,
             cached_jpeg: Vec::new(),
@@ -456,19 +497,22 @@ impl HidSink for MockHidSink {
         Ok(())
     }
 
-    fn type_text(&mut self, text: &str) -> Result<(), String> {
-        if text.is_empty() {
-            return Err("Text must not be empty".into());
-        }
-        if text.chars().any(|ch| helper::char_to_hid(ch).is_none()) {
-            return Err("Unsupported text: only US keyboard characters are supported".into());
+    fn send_key_sequence(
+        &mut self,
+        strokes: &[KeyStroke],
+        char_count: usize,
+    ) -> Result<(), String> {
+        if strokes.is_empty() {
+            return Err("Key stroke sequence must not be empty".into());
         }
         let mut guard = self.state.lock().map_err(|_| "Mock state poisoned")?;
-        guard.typed_count += text.chars().count();
+        guard.typed_count += char_count;
         guard.revision += 1;
-        guard
-            .hid_events
-            .push(format!("TYPE {} chars", text.chars().count()));
+        guard.last_key_strokes = strokes.iter().map(|s| (s.modifier, s.key_code)).collect();
+        guard.hid_events.push(format!(
+            "TYPE {char_count} chars ({} strokes)",
+            strokes.len()
+        ));
         Ok(())
     }
 
@@ -476,6 +520,7 @@ impl HidSink for MockHidSink {
         let mut guard = self.state.lock().map_err(|_| "Mock state poisoned")?;
         guard.key_presses += 1;
         guard.revision += 1;
+        guard.last_key_strokes = vec![(modifier, key_code)];
         guard
             .hid_events
             .push(format!("KEY 0x{modifier:02x} 0x{key_code:02x}"));
@@ -607,10 +652,14 @@ impl HidSink for RealHidSink {
         hid.click_at(x, y, button)
     }
 
-    fn type_text(&mut self, text: &str) -> Result<(), String> {
+    fn send_key_sequence(
+        &mut self,
+        strokes: &[KeyStroke],
+        char_count: usize,
+    ) -> Result<(), String> {
         let _guard = InputGuard::acquire(&Self::lock_path())?;
         let mut hid = HidController::new(1920, 1080, &self.kbd_path, &self.mouse_path);
-        hid.type_text(text)
+        hid.send_key_sequence(strokes, Duration::from_millis(35), char_count)
     }
 
     fn send_key(&mut self, modifier: u8, key_code: u8) -> Result<(), String> {
@@ -651,6 +700,7 @@ struct ServiceState {
     frame_counter: u64,
     screen_width: u16,
     screen_height: u16,
+    cursor_pos: (u16, u16),
     capture_status: String,
     safety_locked: bool,
     safety_lock_reason: Option<String>,
@@ -719,6 +769,7 @@ impl ServiceState {
             && (frame.width != self.screen_width || frame.height != self.screen_height)
         {
             self.screen_generation += 1;
+            self.cursor_pos = (0, 0);
         } else if self.capture_status != "ready" {
             self.screen_generation += 1;
         }
@@ -875,6 +926,7 @@ impl ActuatorService {
                 frame_counter: 0,
                 screen_width,
                 screen_height,
+                cursor_pos: (0, 0),
                 capture_status,
                 safety_locked: false,
                 safety_lock_reason: None,
@@ -923,7 +975,9 @@ impl ActuatorService {
                 "observe",
                 "mouse_move",
                 "mouse_click",
+                "coordinates_pixel_normalized_relative",
                 "keyboard_type",
+                "keyboard_korean_2bulsik",
                 "keyboard_press",
                 "wait",
                 "lease",
@@ -1203,8 +1257,14 @@ impl ActuatorService {
             }
         }
 
-        // Validate ALL action steps before sending ANY HID report
-        validate_actions(&req.actions, guard.screen_width, guard.screen_height).map_err(|msg| {
+        // Validate and resolve ALL action steps before capturing or sending ANY HID report
+        let resolved_steps = validate_and_resolve_actions(
+            &req.actions,
+            guard.screen_width,
+            guard.screen_height,
+            guard.cursor_pos,
+        )
+        .map_err(|msg| {
             ServiceError::new(400, "VALIDATION_ERROR", msg, false)
                 .with_command_id(req.command_id.clone())
         })?;
@@ -1234,20 +1294,33 @@ impl ActuatorService {
         let (width, height) = (guard.screen_width, guard.screen_height);
 
         // Execute steps serially
-        let mut steps = Vec::with_capacity(req.actions.len());
+        let mut steps = Vec::with_capacity(resolved_steps.len());
         let mut failed_idx: Option<(usize, String)> = None;
-        for (idx, step) in req.actions.iter().enumerate() {
-            let step_type = step_type_name(step).to_string();
+        for (idx, step) in resolved_steps.iter().enumerate() {
+            let step_type = step_type_name(&req.actions[idx]).to_string();
             let res = match step {
-                ActionStep::MouseMove { x, y } => guard.hid.move_to(width, height, *x, *y),
-                ActionStep::MouseClick { x, y, button } => {
-                    guard.hid.click(width, height, *x, *y, *button)
+                ResolvedStep::MouseMove { x, y } => {
+                    let r = guard.hid.move_to(width, height, *x, *y);
+                    if r.is_ok() {
+                        guard.cursor_pos = (*x, *y);
+                    }
+                    r
                 }
-                ActionStep::KeyboardType { text } => guard.hid.type_text(text),
-                ActionStep::KeyboardPress {
-                    modifier, key_code, ..
-                } => guard.hid.send_key(*modifier, *key_code),
-                ActionStep::Wait { duration_ms } => {
+                ResolvedStep::MouseClick { x, y, button } => {
+                    let r = guard.hid.click(width, height, *x, *y, *button);
+                    if r.is_ok() {
+                        guard.cursor_pos = (*x, *y);
+                    }
+                    r
+                }
+                ResolvedStep::KeyboardType {
+                    strokes,
+                    char_count,
+                } => guard.hid.send_key_sequence(strokes, *char_count),
+                ResolvedStep::KeyboardPress { modifier, key_code } => {
+                    guard.hid.send_key(*modifier, *key_code)
+                }
+                ResolvedStep::Wait { duration_ms } => {
                     thread::sleep(Duration::from_millis(*duration_ms));
                     Ok(())
                 }
@@ -1349,6 +1422,29 @@ impl ActuatorService {
     }
 }
 
+enum ResolvedStep {
+    MouseMove {
+        x: u16,
+        y: u16,
+    },
+    MouseClick {
+        x: u16,
+        y: u16,
+        button: u8,
+    },
+    KeyboardType {
+        strokes: Vec<KeyStroke>,
+        char_count: usize,
+    },
+    KeyboardPress {
+        modifier: u8,
+        key_code: u8,
+    },
+    Wait {
+        duration_ms: u64,
+    },
+}
+
 fn step_type_name(step: &ActionStep) -> &'static str {
     match step {
         ActionStep::MouseMove { .. } => "mouse_move",
@@ -1359,35 +1455,62 @@ fn step_type_name(step: &ActionStep) -> &'static str {
     }
 }
 
-fn validate_actions(actions: &[ActionStep], width: u16, height: u16) -> Result<(), String> {
+fn validate_and_resolve_actions(
+    actions: &[ActionStep],
+    width: u16,
+    height: u16,
+    initial_cursor: (u16, u16),
+) -> Result<Vec<ResolvedStep>, String> {
     if actions.is_empty() || actions.len() > MAX_ACTIONS_PER_COMMAND {
         return Err(format!(
             "actions must contain 1..={MAX_ACTIONS_PER_COMMAND} steps"
         ));
     }
+    let mut sim_cursor = initial_cursor;
+    let mut resolved = Vec::with_capacity(actions.len());
     for (idx, step) in actions.iter().enumerate() {
         match step {
-            ActionStep::MouseMove { x, y } | ActionStep::MouseClick { x, y, .. } => {
-                if *x >= width || *y >= height {
-                    return Err(format!(
-                        "Step {idx}: coordinates ({x}, {y}) outside {width}x{height}"
-                    ));
-                }
+            ActionStep::MouseMove { target } => {
+                let (x, y) = target
+                    .resolve(width, height, sim_cursor)
+                    .map_err(|e| format!("Step {idx}: {e}"))?;
+                sim_cursor = (x, y);
+                resolved.push(ResolvedStep::MouseMove { x, y });
             }
-            ActionStep::KeyboardType { text } => {
-                if text.is_empty() {
-                    return Err(format!("Step {idx}: keyboard_type text must not be empty"));
-                }
-                if text.chars().any(|ch| helper::char_to_hid(ch).is_none()) {
-                    return Err(format!(
-                        "Step {idx}: unsupported character; only US keyboard characters are supported"
-                    ));
-                }
+            ActionStep::MouseClick { target, button } => {
+                let (x, y) = target
+                    .resolve(width, height, sim_cursor)
+                    .map_err(|e| format!("Step {idx}: {e}"))?;
+                sim_cursor = (x, y);
+                resolved.push(ResolvedStep::MouseClick {
+                    x,
+                    y,
+                    button: *button,
+                });
             }
-            ActionStep::KeyboardPress { key_code, .. } => {
-                if *key_code == 0 {
-                    return Err(format!("Step {idx}: invalid key_code 0"));
+            ActionStep::KeyboardType {
+                text,
+                layout,
+                ime_toggle,
+                initial_ime,
+            } => {
+                let strokes = encode_text(text, *layout, *ime_toggle, *initial_ime)
+                    .map_err(|e| format!("Step {idx}: {e}"))?;
+                resolved.push(ResolvedStep::KeyboardType {
+                    strokes,
+                    char_count: text.chars().count(),
+                });
+            }
+            ActionStep::KeyboardPress {
+                modifier, key_code, ..
+            } => {
+                if *modifier == 0 && *key_code == 0 {
+                    return Err(format!("Step {idx}: invalid empty key press"));
                 }
+                resolved.push(ResolvedStep::KeyboardPress {
+                    modifier: *modifier,
+                    key_code: *key_code,
+                });
             }
             ActionStep::Wait { duration_ms } => {
                 if *duration_ms > MAX_WAIT_MS {
@@ -1395,46 +1518,13 @@ fn validate_actions(actions: &[ActionStep], width: u16, height: u16) -> Result<(
                         "Step {idx}: wait duration_ms {duration_ms} exceeds max {MAX_WAIT_MS}"
                     ));
                 }
+                resolved.push(ResolvedStep::Wait {
+                    duration_ms: *duration_ms,
+                });
             }
         }
     }
-    Ok(())
-}
-
-pub fn parse_key_press(key: &str, modifiers: &[String]) -> Result<(u8, u8), String> {
-    let mut mod_byte = helper::MOD_NONE;
-    for m in modifiers {
-        match m.trim().to_ascii_lowercase().as_str() {
-            "ctrl" | "control" => mod_byte |= helper::MOD_CTRL,
-            "shift" => mod_byte |= helper::MOD_SHIFT,
-            "alt" => mod_byte |= helper::MOD_ALT,
-            "win" | "meta" | "super" | "gui" => mod_byte |= helper::MOD_WIN,
-            other => return Err(format!("Unsupported modifier: {other}")),
-        }
-    }
-    let trimmed = key.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    let code = match lower.as_str() {
-        "enter" | "return" => helper::KEY_ENTER,
-        "esc" | "escape" => helper::KEY_ESC,
-        "backspace" => helper::KEY_BACKSPACE,
-        "tab" => helper::KEY_TAB,
-        "space" => helper::KEY_SPACE,
-        "f4" => helper::KEY_F4,
-        "f5" => helper::KEY_F5,
-        "f11" => helper::KEY_F11,
-        "right" => helper::KEY_RIGHT,
-        "left" => helper::KEY_LEFT,
-        "down" => helper::KEY_DOWN,
-        "up" => helper::KEY_UP,
-        _ if trimmed.chars().count() == 1 => {
-            let ch = trimmed.chars().next().unwrap();
-            helper::key_char(ch)
-                .ok_or_else(|| format!("Unsupported key for keyboard_press: {trimmed}"))?
-        }
-        _ => return Err(format!("Unsupported key for keyboard_press: {trimmed}")),
-    };
-    Ok((mod_byte, code))
+    Ok(resolved)
 }
 
 pub fn calc_changed_ratio(img1: &RgbImage, img2: &RgbImage) -> f64 {

@@ -1,12 +1,12 @@
 //! MCP Streamable HTTP (JSON-RPC 2.0, 2025-03-26) endpoint for ActuatorService.
 //! Security boundary: invoked only after HTTP authentication, and never exposes admin `resume`.
 
-use crate::actuator::{
-    ActionStep, ActuatorService, CommandRequest, ObserveOptions, Region, ServiceError,
+use crate::http::{
+    JsonValue, command_record_to_json, device_info_to_json, device_status_to_json, json_escape,
+    lease_to_json, observation_to_json, parse_action_step, parse_json,
 };
-use crate::actuator_http::{
-    command_record_to_json, device_info_to_json, device_status_to_json, json_escape, lease_to_json,
-    observation_to_json, parse_action_step, parse_json, JsonValue,
+use actuator_core::{
+    ActionStep, ActuatorService, CommandRequest, ObserveOptions, Region, ServiceError,
 };
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -131,26 +131,26 @@ fn handle_tools_list() -> String {
         ),
         tool_schema(
             "mouse_move",
-            "Move the USB HID mouse pointer to original screen pixel coordinates (x, y).",
-            "{\"x\":{\"type\":\"integer\",\"minimum\":0},\"y\":{\"type\":\"integer\",\"minimum\":0},\"lease_id\":{\"type\":\"string\"},\"expected_screen_generation\":{\"type\":\"integer\",\"minimum\":1},\"command_id\":{\"type\":\"string\"}}",
-            &["x", "y", "lease_id"],
+            "Move the USB HID mouse pointer using pixel (0..width-1), normalized (0.0..=1.0), or relative (dx/dy offset) coordinates.",
+            "{\"coordinate_type\":{\"type\":\"string\",\"enum\":[\"pixel\",\"normalized\",\"relative\"],\"description\":\"Coordinate mode (default pixel)\"},\"x\":{\"type\":\"number\",\"description\":\"X pixel or normalized coordinate (or relative dx fallback)\"},\"y\":{\"type\":\"number\",\"description\":\"Y pixel or normalized coordinate (or relative dy fallback)\"},\"dx\":{\"type\":\"integer\",\"description\":\"Relative horizontal pixel delta when coordinate_type=relative\"},\"dy\":{\"type\":\"integer\",\"description\":\"Relative vertical pixel delta when coordinate_type=relative\"},\"lease_id\":{\"type\":\"string\"},\"expected_screen_generation\":{\"type\":\"integer\",\"minimum\":1},\"command_id\":{\"type\":\"string\"}}",
+            &["lease_id"],
         ),
         tool_schema(
             "mouse_click",
-            "Move to (x, y) in original screen coordinates and click left/right/middle mouse button.",
-            "{\"x\":{\"type\":\"integer\",\"minimum\":0},\"y\":{\"type\":\"integer\",\"minimum\":0},\"button\":{\"type\":\"string\",\"enum\":[\"left\",\"right\",\"middle\"]},\"lease_id\":{\"type\":\"string\"},\"expected_screen_generation\":{\"type\":\"integer\",\"minimum\":1},\"command_id\":{\"type\":\"string\"}}",
-            &["x", "y", "lease_id"],
+            "Move to target coordinates (pixel/normalized/relative) and click left/right/middle mouse button.",
+            "{\"coordinate_type\":{\"type\":\"string\",\"enum\":[\"pixel\",\"normalized\",\"relative\"],\"description\":\"Coordinate mode (default pixel)\"},\"x\":{\"type\":\"number\",\"description\":\"X pixel or normalized coordinate (or relative dx fallback)\"},\"y\":{\"type\":\"number\",\"description\":\"Y pixel or normalized coordinate (or relative dy fallback)\"},\"dx\":{\"type\":\"integer\",\"description\":\"Relative horizontal pixel delta when coordinate_type=relative\"},\"dy\":{\"type\":\"integer\",\"description\":\"Relative vertical pixel delta when coordinate_type=relative\"},\"button\":{\"type\":\"string\",\"enum\":[\"left\",\"right\",\"middle\"]},\"lease_id\":{\"type\":\"string\"},\"expected_screen_generation\":{\"type\":\"integer\",\"minimum\":1},\"command_id\":{\"type\":\"string\"}}",
+            &["lease_id"],
         ),
         tool_schema(
             "keyboard_type",
-            "Type a US ASCII string via USB HID keyboard (validated upfront before sending any report).",
-            "{\"text\":{\"type\":\"string\",\"minLength\":1},\"lease_id\":{\"type\":\"string\"},\"expected_screen_generation\":{\"type\":\"integer\",\"minimum\":1},\"command_id\":{\"type\":\"string\"}}",
+            "Type ASCII or Korean 2-bulsik text via USB HID keyboard with optional IME toggle (validated upfront before sending any report).",
+            "{\"text\":{\"type\":\"string\",\"minLength\":1},\"layout\":{\"type\":\"string\",\"enum\":[\"ascii\",\"korean_2bulsik\"],\"description\":\"Keyboard encoding layout (default ascii)\"},\"ime_toggle\":{\"type\":\"string\",\"enum\":[\"none\",\"right_alt\",\"hangul\"],\"description\":\"Optional IME switch key before/after Hangul or ASCII runs (default none)\"},\"initial_ime\":{\"type\":\"string\",\"enum\":[\"english\",\"korean\"],\"description\":\"Assumed target host IME state prior to typing (default english)\"},\"lease_id\":{\"type\":\"string\"},\"expected_screen_generation\":{\"type\":\"integer\",\"minimum\":1},\"command_id\":{\"type\":\"string\"}}",
             &["text", "lease_id"],
         ),
         tool_schema(
             "keyboard_press",
-            "Press a single key with optional modifiers (ctrl, shift, alt, win).",
-            "{\"key\":{\"type\":\"string\"},\"modifiers\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"ctrl\",\"shift\",\"alt\",\"win\"]}},\"lease_id\":{\"type\":\"string\"},\"expected_screen_generation\":{\"type\":\"integer\",\"minimum\":1},\"command_id\":{\"type\":\"string\"}}",
+            "Press a key or standalone modifier (supports F1-F12, home/end/pageup/pagedown/insert/delete/capslock/printscreen/menu, hangul/hanja, ralt) with optional modifiers.",
+            "{\"key\":{\"type\":\"string\"},\"modifiers\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"ctrl\",\"shift\",\"alt\",\"win\",\"rctrl\",\"rshift\",\"ralt\",\"rwin\"]}},\"lease_id\":{\"type\":\"string\"},\"expected_screen_generation\":{\"type\":\"integer\",\"minimum\":1},\"command_id\":{\"type\":\"string\"}}",
             &["key", "lease_id"],
         ),
         tool_schema(

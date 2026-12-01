@@ -13,6 +13,11 @@ use std::{
 };
 use uuid::Uuid;
 
+#[cfg(feature = "rerun-logging")]
+pub type RerunHandle = rerun::RecordingStream;
+#[cfg(not(feature = "rerun-logging"))]
+pub type RerunHandle = ();
+
 pub fn scene_from_ocr(observation: Observation) -> Scene {
     let has = |s: &str| {
         observation
@@ -119,20 +124,18 @@ pub fn scene_from_ocr(observation: Observation) -> Scene {
     }
 }
 
-pub fn run(dir: &Path, max_probes: usize, rerun:Option<rerun::RecordingStream>) -> Result<(), String> {
+pub fn run(dir: &Path, max_probes: usize, rerun: Option<RerunHandle>) -> Result<(), String> {
     if !(1..=30).contains(&max_probes) {
         return Err("max-probes must be 1..30".into());
     }
     let output_dir = if dir.file_name().is_some_and(|name| name == "--") {
         let hash = Uuid::new_v4().simple().to_string();
 
-        dir.parent()
-            .unwrap_or(Path::new("."))
-            .join(hash)
+        dir.parent().unwrap_or(Path::new(".")).join(hash)
     } else {
         dir.to_path_buf()
     };
-    
+
     println!("Path: {}", output_dir.display());
 
     std::fs::create_dir(&output_dir).map_err(|err| format!("Error: {err}"))?;
@@ -179,7 +182,8 @@ struct Web {
     dir: PathBuf,
     require_root: bool,
     latest_jpeg: Vec<u8>,
-    rerun: Option<rerun::RecordingStream>,
+    #[cfg_attr(not(feature = "rerun-logging"), allow(dead_code))]
+    rerun: Option<RerunHandle>,
 }
 impl Environment for Web {
     fn now(&self) -> Duration {
@@ -236,14 +240,17 @@ impl Environment for Web {
         _current_state: &str,
         _event: &str,
         _click: Option<(u16, u16)>,
-    )
-    {
+    ) {
+        #[cfg(feature = "rerun-logging")]
         if let Some(rec) = &self.rerun {
             let mut edges = Vec::new();
             for e in &_graph.edges {
                 if let Some(to) = e.to {
                     if e.outcome == EdgeOutcome::Transition {
-                        edges.push((_graph.nodes[e.from].state.as_str(), _graph.nodes[to].state.as_str()));
+                        edges.push((
+                            _graph.nodes[e.from].state.as_str(),
+                            _graph.nodes[to].state.as_str(),
+                        ));
                     }
                 }
             }

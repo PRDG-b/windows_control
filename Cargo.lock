@@ -3,6 +3,44 @@
 version = 4
 
 [[package]]
+name = "actuator-api"
+version = "0.1.0"
+dependencies = [
+ "actuator-core",
+ "actuator-hid",
+ "uuid",
+]
+
+[[package]]
+name = "actuator-capture"
+version = "0.1.0"
+dependencies = [
+ "image",
+]
+
+[[package]]
+name = "actuator-core"
+version = "0.1.0"
+dependencies = [
+ "actuator-capture",
+ "actuator-hid",
+ "image",
+ "uuid",
+]
+
+[[package]]
+name = "actuator-hid"
+version = "0.1.0"
+
+[[package]]
+name = "actuator-runtime"
+version = "0.1.0"
+dependencies = [
+ "actuator-api",
+ "actuator-core",
+]
+
+[[package]]
 name = "addr2line"
 version = "0.27.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4814,6 +4852,10 @@ checksum = "09ec2a7bb152e2252b53fa7803150007879548bc709c039df7627cabbd05d469"
 name = "windows_control"
 version = "0.1.0"
 dependencies = [
+ "actuator-api",
+ "actuator-capture",
+ "actuator-core",
+ "actuator-hid",
  "image",
  "rerun",
  "uuid",

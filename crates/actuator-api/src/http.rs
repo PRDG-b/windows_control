@@ -1,15 +1,16 @@
 //! Minimal HTTP/1.1 REST server for the ActuatorService (zero extra dependencies).
 
-use crate::actuator::{
-    parse_key_press, ActionStep, ActuatorService, CommandRecord, CommandRequest, DeviceInfo,
-    DeviceStatus, Lease, ObservationResult, ObserveOptions, ServiceError,
+use crate::mcp::{self, McpHttpOutcome, parse_region};
+use actuator_core::{
+    ActionStep, ActuatorService, CommandRecord, CommandRequest, DeviceInfo, DeviceStatus, Lease,
+    ObservationResult, ObserveOptions, ServiceError, parse_key_press,
 };
-use crate::actuator_mcp::{self, parse_region, McpHttpOutcome};
+use actuator_hid::{CoordinateType, ImeToggle, InitialIme, KeyboardLayout, PointTarget};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -215,7 +216,7 @@ fn dispatch(method: &str, path: &str, body: &[u8], service: &ActuatorService) ->
         ("POST", "/api/v1/observations") => handle_observe(body, service, "none"),
         ("POST", "/api/v1/observations/ocr") => handle_observe(body, service, "tesseract"),
         ("POST", "/api/v1/commands") => handle_command(body, service),
-        ("POST", "/mcp") => match actuator_mcp::handle_mcp_http(body, service) {
+        ("POST", "/mcp") => match mcp::handle_mcp_http(body, service) {
             McpHttpOutcome::Json(status, json) => HttpResponse::json(status, json),
             McpHttpOutcome::AcceptedEmpty => HttpResponse {
                 status: 202,
@@ -462,6 +463,63 @@ fn handle_command(body: &[u8], service: &ActuatorService) -> HttpResponse {
     }
 }
 
+fn field_val<'a>(
+    obj: &'a HashMap<String, JsonValue>,
+    params: &'a HashMap<String, JsonValue>,
+    key: &str,
+) -> Option<&'a JsonValue> {
+    params.get(key).or_else(|| obj.get(key))
+}
+
+fn parse_point_target(
+    obj: &HashMap<String, JsonValue>,
+    params: &HashMap<String, JsonValue>,
+) -> Result<PointTarget, String> {
+    let coord_type = match field_val(obj, params, "coordinate_type") {
+        Some(v) => CoordinateType::parse(v.as_str().ok_or("Invalid string 'coordinate_type'")?)?,
+        None => CoordinateType::Pixel,
+    };
+    match coord_type {
+        CoordinateType::Pixel => {
+            let get_u16 = |k: &str| -> Result<u16, String> {
+                let v = field_val(obj, params, k)
+                    .and_then(JsonValue::as_u64)
+                    .ok_or_else(|| format!("Missing or invalid integer '{k}'"))?;
+                u16::try_from(v).map_err(|_| format!("'{k}' out of u16 range"))
+            };
+            Ok(PointTarget::Pixel {
+                x: get_u16("x")?,
+                y: get_u16("y")?,
+            })
+        }
+        CoordinateType::Normalized => {
+            let get_f64 = |k: &str| -> Result<f64, String> {
+                field_val(obj, params, k)
+                    .and_then(JsonValue::as_f64)
+                    .ok_or_else(|| format!("Missing or invalid number '{k}'"))
+            };
+            Ok(PointTarget::Normalized {
+                x: get_f64("x")?,
+                y: get_f64("y")?,
+            })
+        }
+        CoordinateType::Relative => {
+            let get_i32_either = |primary: &str, fallback: &str| -> Result<i32, String> {
+                field_val(obj, params, primary)
+                    .or_else(|| field_val(obj, params, fallback))
+                    .and_then(JsonValue::as_i32)
+                    .ok_or_else(|| {
+                        format!("Missing or invalid integer '{primary}' (or '{fallback}')")
+                    })
+            };
+            Ok(PointTarget::Relative {
+                dx: get_i32_either("dx", "x")?,
+                dy: get_i32_either("dy", "y")?,
+            })
+        }
+    }
+}
+
 pub(crate) fn parse_action_step(val: &JsonValue) -> Result<ActionStep, String> {
     let obj = val.as_object().ok_or("Each action must be an object")?;
     let step_type = obj
@@ -472,23 +530,12 @@ pub(crate) fn parse_action_step(val: &JsonValue) -> Result<ActionStep, String> {
         .get("parameters")
         .and_then(JsonValue::as_object)
         .unwrap_or(obj);
-    let get_u16 = |k: &str| -> Result<u16, String> {
-        let v = params
-            .get(k)
-            .or_else(|| obj.get(k))
-            .and_then(JsonValue::as_u64)
-            .ok_or_else(|| format!("Missing or invalid integer '{k}'"))?;
-        u16::try_from(v).map_err(|_| format!("'{k}' out of u16 range"))
-    };
     match step_type {
         "mouse_move" => Ok(ActionStep::MouseMove {
-            x: get_u16("x")?,
-            y: get_u16("y")?,
+            target: parse_point_target(obj, params)?,
         }),
         "mouse_click" => {
-            let button_str = params
-                .get("button")
-                .or_else(|| obj.get("button"))
+            let button_str = field_val(obj, params, "button")
                 .and_then(JsonValue::as_str)
                 .unwrap_or("left");
             let button = match button_str {
@@ -498,30 +545,38 @@ pub(crate) fn parse_action_step(val: &JsonValue) -> Result<ActionStep, String> {
                 other => return Err(format!("Unsupported mouse button: {other}")),
             };
             Ok(ActionStep::MouseClick {
-                x: get_u16("x")?,
-                y: get_u16("y")?,
+                target: parse_point_target(obj, params)?,
                 button,
             })
         }
         "keyboard_type" => {
-            let text = params
-                .get("text")
-                .or_else(|| obj.get("text"))
+            let text = field_val(obj, params, "text")
                 .and_then(JsonValue::as_str)
                 .ok_or("Missing string 'text'")?;
+            let layout = match field_val(obj, params, "layout") {
+                Some(v) => KeyboardLayout::parse(v.as_str().ok_or("Invalid string 'layout'")?)?,
+                None => KeyboardLayout::Ascii,
+            };
+            let ime_toggle = match field_val(obj, params, "ime_toggle") {
+                Some(v) => ImeToggle::parse(v.as_str().ok_or("Invalid string 'ime_toggle'")?)?,
+                None => ImeToggle::None,
+            };
+            let initial_ime = match field_val(obj, params, "initial_ime") {
+                Some(v) => InitialIme::parse(v.as_str().ok_or("Invalid string 'initial_ime'")?)?,
+                None => InitialIme::English,
+            };
             Ok(ActionStep::KeyboardType {
                 text: text.to_string(),
+                layout,
+                ime_toggle,
+                initial_ime,
             })
         }
         "keyboard_press" => {
-            let key = params
-                .get("key")
-                .or_else(|| obj.get("key"))
+            let key = field_val(obj, params, "key")
                 .and_then(JsonValue::as_str)
                 .ok_or("Missing string 'key'")?;
-            let modifiers = params
-                .get("modifiers")
-                .or_else(|| obj.get("modifiers"))
+            let modifiers = field_val(obj, params, "modifiers")
                 .and_then(JsonValue::as_array)
                 .map(|arr| {
                     arr.iter()
@@ -538,9 +593,7 @@ pub(crate) fn parse_action_step(val: &JsonValue) -> Result<ActionStep, String> {
             })
         }
         "wait" => {
-            let duration_ms = params
-                .get("duration_ms")
-                .or_else(|| obj.get("duration_ms"))
+            let duration_ms = field_val(obj, params, "duration_ms")
                 .and_then(JsonValue::as_u64)
                 .ok_or("Missing integer 'duration_ms'")?;
             Ok(ActionStep::Wait { duration_ms })
@@ -787,6 +840,24 @@ impl JsonValue {
         }
     }
 
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::Number(n) if n.is_finite() => Some(*n),
+            _ => None,
+        }
+    }
+
+    pub fn as_i32(&self) -> Option<i32> {
+        match self {
+            Self::Number(n)
+                if n.fract() == 0.0 && *n >= f64::from(i32::MIN) && *n <= f64::from(i32::MAX) =>
+            {
+                Some(*n as i32)
+            }
+            _ => None,
+        }
+    }
+
     pub fn as_array(&self) -> Option<&Vec<JsonValue>> {
         match self {
             Self::Array(a) => Some(a),
@@ -920,7 +991,6 @@ impl<'a> JsonParser<'a> {
                     }
                 }
                 _ => {
-                    // Decode UTF-8 sequence starting at self.pos - 1
                     let start = self.pos - 1;
                     let s = std::str::from_utf8(&self.bytes[start..])
                         .map_err(|_| "Invalid UTF-8 in JSON string")?;

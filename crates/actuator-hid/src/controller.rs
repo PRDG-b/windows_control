@@ -3,7 +3,9 @@ use std::io::Write;
 use std::thread;
 use std::time::Duration;
 
-use crate::helper;
+use crate::coords::pixel_to_usb_abs;
+use crate::hangul::KeyStroke;
+use crate::keymap;
 
 #[derive(Debug, Clone)]
 pub struct ActionLog {
@@ -14,8 +16,8 @@ pub struct ActionLog {
 
 pub struct HidController {
     // 마우스/키보드 제어기 구조체 정의
-    pub screen_width: u16,  // 모니터 가로 픽셀 (예: 1920.0)
-    pub screen_height: u16, // 모니터 세로 픽셀 (예: 1080.0)
+    pub screen_width: u16,  // 모니터 가로 픽셀 (예: 1920)
+    pub screen_height: u16, // 모니터 세로 픽셀 (예: 1080)
     kbd_path: String,
     mouse_path: String,
     last_pos: (u16, u16), // 마지막으로 이동한 좌표 바이트
@@ -24,10 +26,6 @@ pub struct HidController {
 }
 
 impl HidController {
-    // 컨트롤러 구현
-    // 마우스 제어 5바이트 패킷 송신
-    // 키보드 제어 8바이트 패킷 송신
-
     // 생성자
     pub fn new(screen_width: u16, screen_height: u16, kbd_path: &str, mouse_path: &str) -> Self {
         Self {
@@ -41,10 +39,6 @@ impl HidController {
         }
     }
 
-    // ---------------------------------------------------------
-    // 헬퍼 함수
-    // ---------------------------------------------------------
-
     fn record(&mut self, desc: String, pos: Option<(u16, u16)>) {
         let step = self.history.len() + 1;
         self.history.push(ActionLog {
@@ -52,8 +46,6 @@ impl HidController {
             description: desc,
             pixel_pos: pos,
         });
-
-        // 후속 동작 위해 잠시 대기
         thread::sleep(Duration::from_millis(80));
     }
 
@@ -68,19 +60,18 @@ impl HidController {
         match file.write_all(packet) {
             Ok(_) => {
                 let _ = file.flush();
-                return Ok(());
+                Ok(())
             }
-            Err(e) => return Err(format!("Failed to Send packet: {}", e)),
+            Err(e) => Err(format!("Failed to Send packet: {}", e)),
         }
     }
 
     // (x, y) 픽셀좌표를 HID 용 4바이트 변환하는 함수
-    fn to_abs_bytes(&self, x: u16, y: u16) -> [u8; 4] {
-        let abs_x = ((x as u32 * 32767) / self.screen_width as u32) as u16;
-        let abs_y = ((y as u32 * 32767) / self.screen_height as u32) as u16;
+    fn to_abs_bytes(&self, x: u16, y: u16) -> Result<[u8; 4], String> {
+        let (abs_x, abs_y) = pixel_to_usb_abs(x, y, self.screen_width, self.screen_height)?;
         let [xl, xh] = abs_x.to_le_bytes();
         let [yl, yh] = abs_y.to_le_bytes();
-        [xl, xh, yl, yh]
+        Ok([xl, xh, yl, yh])
     }
 
     // ---------------------------------------------------------
@@ -93,32 +84,12 @@ impl HidController {
 
     // 좌표 이동
     pub fn move_to(&mut self, x: u16, y: u16) -> Result<(), String> {
-        if self.screen_width == 0
-            || self.screen_height == 0
-            || x >= self.screen_width
-            || y >= self.screen_height
-        {
-            return Err("Mouse coordinates outside screen".into());
-        }
-        // 픽셀 좌표를 USB 절대 좌표로 비례 변환
-        // as f32, as u16은 타입 캐스팅 문법임
-        let abs_x = ((x as f32 / self.screen_width as f32) * 32767.0) as u16;
-        let abs_y = ((y as f32 / self.screen_height as f32) * 32767.0) as u16;
-        println!(
-            "Pixel casting: P({}, {}) -> USB({}, {})",
-            x, y, abs_x, abs_y
-        );
-
-        // 16비트 숫자를 2바이트로 쪼개기
-        let x_bytes: [u8; 2] = abs_x.to_le_bytes(); // [하위 1바이트, 상위 1바이트]
+        let (abs_x, abs_y) = pixel_to_usb_abs(x, y, self.screen_width, self.screen_height)?;
+        let x_bytes: [u8; 2] = abs_x.to_le_bytes();
         let y_bytes: [u8; 2] = abs_y.to_le_bytes();
 
-        // 마우스 이동 패킷 (버튼 = 0x00)
         let move_packet: [u8; 5] = [0x00, x_bytes[0], x_bytes[1], y_bytes[0], y_bytes[1]];
-
-        // 패킷 전송
-        // self.last_bytes = [x_bytes[0], x_bytes[1], y_bytes[0], y_bytes[1]];
-        let _ = Self::write_packet(&self.mouse_path, &move_packet)?;
+        Self::write_packet(&self.mouse_path, &move_packet)?;
         self.used = true;
         self.last_pos = (x, y);
         self.record(
@@ -131,26 +102,22 @@ impl HidController {
     // 제자리 클릭
     pub fn click(&mut self, button: u8, click_dur: u64) -> Result<(), String> {
         let (x, y) = self.last_pos;
-        let b = self.to_abs_bytes(x, y);
+        let b = self.to_abs_bytes(x, y)?;
 
-        let _ = Self::write_packet(&self.mouse_path, &[button, b[0], b[1], b[2], b[3]])?; // 누름
+        Self::write_packet(&self.mouse_path, &[button, b[0], b[1], b[2], b[3]])?;
         self.used = true;
         thread::sleep(Duration::from_millis(click_dur));
         Self::write_packet(&self.mouse_path, &[0x00, b[0], b[1], b[2], b[3]])?;
 
         let abs_x = u16::from_le_bytes([b[0], b[1]]);
         let abs_y = u16::from_le_bytes([b[2], b[3]]);
-        let x = ((abs_x as u32 * self.screen_width as u32) / 32767) as u16;
-        let y = ((abs_y as u32 * self.screen_height as u32) / 32767) as u16;
 
         let btn_name = match button {
-            0x01 => "L-CLICK", // 좌클릭
-            0x02 => "R-CLICK", // 우클릭
-            0x04 => "M-CLICK", // 휠(중간)클릭
+            0x01 => "L-CLICK",
+            0x02 => "R-CLICK",
+            0x04 => "M-CLICK",
             _ => "CLICK",
         };
-        // 5. 지속시간(click_dur)을 포함해서 history에 기록!
-        // 예: "L-CLICK 2S (960,540) ABS(16383,16383)"
         self.record(
             format!(
                 "{} {}S ({},{}) ABS({},{})",
@@ -176,15 +143,43 @@ impl HidController {
         let down = [modifier, 0x00, key_code, 0, 0, 0, 0, 0];
         let up = [0x00u8; 8];
 
-        let _ = Self::write_packet(&self.kbd_path, &down)?;
+        Self::write_packet(&self.kbd_path, &down)?;
         self.used = true;
         thread::sleep(Duration::from_secs(down_dur));
-        let _ = Self::write_packet(&self.kbd_path, &up)?;
+        Self::write_packet(&self.kbd_path, &up)?;
 
         self.record(
             format!("KEY MOD:0x{:02X} CODE:0x{:02X}", modifier, key_code),
             None,
         );
+        Ok(())
+    }
+
+    // 사전 검증된 HID 키 시퀀스 송신 (민감정보 보호: 원문 텍스트를 로그에 남기지 않음)
+    pub fn send_key_sequence(
+        &mut self,
+        strokes: &[KeyStroke],
+        interval: Duration,
+        char_count: usize,
+    ) -> Result<(), String> {
+        for stroke in strokes {
+            Self::write_packet(
+                &self.kbd_path,
+                &[stroke.modifier, 0, stroke.key_code, 0, 0, 0, 0, 0],
+            )?;
+            self.used = true;
+            if !interval.is_zero() {
+                thread::sleep(interval);
+            }
+            Self::write_packet(&self.kbd_path, &[0; 8])?;
+            if !interval.is_zero() {
+                thread::sleep(interval);
+            }
+            if stroke.post_delay_ms > 0 {
+                thread::sleep(Duration::from_millis(stroke.post_delay_ms));
+            }
+        }
+        self.record(format!("TYPE {} characters", char_count), None);
         Ok(())
     }
 
@@ -199,20 +194,36 @@ impl HidController {
         text: &str,
         interval: Duration,
     ) -> Result<(), String> {
-        if text.chars().any(|ch| helper::char_to_hid(ch).is_none()) {
+        if text.chars().any(|ch| keymap::char_to_hid(ch).is_none()) {
             return Err("Unsupported text: only US keyboard characters are supported".into());
         }
-        for ch in text.chars() {
-            if let Some((modifier, key_code)) = helper::char_to_hid(ch) {
-                Self::write_packet(&self.kbd_path, &[modifier, 0, key_code, 0, 0, 0, 0, 0])?;
-                self.used = true;
-                thread::sleep(interval);
-                Self::write_packet(&self.kbd_path, &[0; 8])?;
-                thread::sleep(interval);
+        let strokes: Vec<KeyStroke> = text
+            .chars()
+            .filter_map(keymap::char_to_hid)
+            .map(|(modifier, key_code)| KeyStroke {
+                modifier,
+                key_code,
+                post_delay_ms: 0,
+            })
+            .collect();
+        self.send_key_sequence(&strokes, interval, text.chars().count())
+    }
+
+    pub fn release_all(&self) -> Result<(), String> {
+        let mut errors = Vec::new();
+        for (path, packet) in [
+            (&self.kbd_path, [0u8; 8].as_slice()),
+            (&self.mouse_path, [0u8; 5].as_slice()),
+        ] {
+            if let Err(err) = Self::write_packet(path, packet) {
+                errors.push(err);
             }
         }
-        self.record(format!("TYPE {} characters", text.chars().count()), None);
-        Ok(())
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
     }
 }
 
@@ -223,13 +234,12 @@ impl Drop for HidController {
         }
         eprintln!("[Drop] Release All control of Keyboard/Mouse...");
 
-        // 1. 키보드 모든 키 떼기 (8바이트 모두 0)
         let _ = Self::write_packet(&self.kbd_path, &[0, 0, 0, 0, 0, 0, 0, 0]);
 
-        // 2. 마우스 버튼 떼기 (마지막 좌표는 유지하되 첫 번째 바이트(버튼)를 0으로!)
         let (x, y) = self.last_pos;
-        let [xl, xh, yl, yh] = self.to_abs_bytes(x, y);
-        let _ = Self::write_packet(&self.mouse_path, &[0x00, xl, xh, yl, yh]);
+        if let Ok([xl, xh, yl, yh]) = self.to_abs_bytes(x, y) {
+            let _ = Self::write_packet(&self.mouse_path, &[0x00, xl, xh, yl, yh]);
+        }
     }
 }
 
@@ -238,6 +248,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
+
     fn paths() -> (String, String) {
         let base = std::env::temp_dir().join(format!(
             "wc-hid-{}-{}",
@@ -254,6 +265,7 @@ mod tests {
             mouse.to_str().unwrap().into(),
         )
     }
+
     #[test]
     fn unsupported_text_and_invalid_coords_send_nothing_even_on_drop() {
         let (keyboard, mouse) = paths();
@@ -265,6 +277,7 @@ mod tests {
         assert!(std::fs::read(&keyboard).unwrap().is_empty());
         assert!(std::fs::read(&mouse).unwrap().is_empty());
     }
+
     #[test]
     fn release_matches_device_report_sizes() {
         let (keyboard, mouse) = paths();
@@ -283,5 +296,28 @@ mod tests {
         hid.type_text_with_interval("abc", Duration::ZERO).unwrap();
         assert_eq!(hid.history.len(), 1);
         assert_eq!(hid.history[0].description, "TYPE 3 characters");
+    }
+
+    #[test]
+    fn key_sequence_writes_down_and_up_reports() {
+        let (keyboard, mouse) = paths();
+        let mut hid = HidController::new(1920, 1080, &keyboard, &mouse);
+        let strokes = [
+            KeyStroke {
+                modifier: keymap::MOD_RALT,
+                key_code: 0,
+                post_delay_ms: 0,
+            },
+            KeyStroke {
+                modifier: 0,
+                key_code: keymap::key_char('r').unwrap(),
+                post_delay_ms: 0,
+            },
+        ];
+        hid.send_key_sequence(&strokes, Duration::ZERO, 1).unwrap();
+        let written = std::fs::read(&keyboard).unwrap();
+        assert_eq!(written, vec![0; 8]);
+        assert_eq!(hid.history.len(), 1);
+        assert_eq!(hid.history[0].description, "TYPE 1 characters");
     }
 }

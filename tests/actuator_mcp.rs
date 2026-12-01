@@ -1,9 +1,9 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use windows_control::actuator::ActuatorService;
-use windows_control::actuator_http::{parse_json, spawn_server, JsonValue};
+use windows_control::actuator_http::{JsonValue, parse_json, spawn_server};
 
 fn http_request(
     addr: std::net::SocketAddr,
@@ -370,6 +370,85 @@ fn mcp_capture_region_lease_hid_and_safety_stop() {
             .as_bool(),
         Some(true)
     );
+
+    stop_flag.store(true, Ordering::Relaxed);
+    handle.join().unwrap();
+}
+
+#[test]
+fn mcp_normalized_relative_and_korean_typing() {
+    let (svc, mock_state) = ActuatorService::new_mock(1920, 1080);
+    let (addr, stop_flag, handle) = spawn_server("127.0.0.1:0", Arc::new(svc), None).unwrap();
+
+    let (_, lease_resp) = mcp_call(
+        addr,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"manage_lease","arguments":{"action":"acquire","holder_id":"mcp-step2","ttl_seconds":60}}}"#,
+        None,
+    );
+    let lease_text = lease_resp
+        .as_object()
+        .unwrap()
+        .get("result")
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .get("content")
+        .unwrap()
+        .as_array()
+        .unwrap()[0]
+        .as_object()
+        .unwrap()
+        .get("text")
+        .unwrap()
+        .as_str()
+        .unwrap();
+    let lease_id = parse_json(lease_text)
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .get("lease")
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .get("lease_id")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mv1 = format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"mouse_move","arguments":{{"coordinate_type":"normalized","x":0.5,"y":0.5,"lease_id":"{lease_id}"}}}}}}"#
+    );
+    let (_, r1) = mcp_call(addr, &mv1, None);
+    assert_eq!(
+        r1.as_object().unwrap()["result"].as_object().unwrap()["isError"].as_bool(),
+        Some(false)
+    );
+    assert_eq!(mock_state.lock().unwrap().last_move, Some((960, 540)));
+
+    let mv2 = format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"mouse_move","arguments":{{"coordinate_type":"relative","dx":120,"dy":-60,"lease_id":"{lease_id}"}}}}}}"#
+    );
+    let (_, r2) = mcp_call(addr, &mv2, None);
+    assert_eq!(
+        r2.as_object().unwrap()["result"].as_object().unwrap()["isError"].as_bool(),
+        Some(false)
+    );
+    assert_eq!(mock_state.lock().unwrap().last_move, Some((1080, 480)));
+
+    let ko = format!(
+        r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"keyboard_type","arguments":{{"text":"안녕 1","layout":"korean_2bulsik","ime_toggle":"right_alt","initial_ime":"english","lease_id":"{lease_id}"}}}}}}"#
+    );
+    let (_, r3) = mcp_call(addr, &ko, None);
+    assert_eq!(
+        r3.as_object().unwrap()["result"].as_object().unwrap()["isError"].as_bool(),
+        Some(false)
+    );
+    let st = mock_state.lock().unwrap();
+    assert_eq!(st.typed_count, 4);
+    assert_eq!(st.last_key_strokes.first(), Some(&(0x40, 0)));
+    assert_eq!(st.last_key_strokes.last(), Some(&(0x40, 0)));
+    drop(st);
 
     stop_flag.store(true, Ordering::Relaxed);
     handle.join().unwrap();

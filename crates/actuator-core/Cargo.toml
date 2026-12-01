@@ -1,0 +1,10 @@
+[package]
+name = "actuator-core"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+actuator-hid = { path = "../actuator-hid" }
+actuator-capture = { path = "../actuator-capture" }
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+uuid = { version = "1.29.3", features = ["v4"] }
