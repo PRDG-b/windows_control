@@ -2,8 +2,9 @@
 
 use crate::actuator::{
     parse_key_press, ActionStep, ActuatorService, CommandRecord, CommandRequest, DeviceInfo,
-    DeviceStatus, Lease, ObservationResult, ServiceError,
+    DeviceStatus, Lease, ObservationResult, ObserveOptions, ServiceError,
 };
+use crate::actuator_mcp::{self, parse_region, McpHttpOutcome};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -211,8 +212,23 @@ fn dispatch(method: &str, path: &str, body: &[u8], service: &ActuatorService) ->
         ("POST", "/api/v1/control/lease") => handle_lease(body, service),
         ("POST", "/api/v1/control/stop") => handle_stop(body, service),
         ("POST", "/api/v1/control/resume") => handle_resume(body, service),
-        ("POST", "/api/v1/observations") => handle_observe(body, service),
+        ("POST", "/api/v1/observations") => handle_observe(body, service, "none"),
+        ("POST", "/api/v1/observations/ocr") => handle_observe(body, service, "tesseract"),
         ("POST", "/api/v1/commands") => handle_command(body, service),
+        ("POST", "/mcp") => match actuator_mcp::handle_mcp_http(body, service) {
+            McpHttpOutcome::Json(status, json) => HttpResponse::json(status, json),
+            McpHttpOutcome::AcceptedEmpty => HttpResponse {
+                status: 202,
+                content_type: "application/json; charset=utf-8",
+                body: Vec::new(),
+            },
+        },
+        ("GET", "/mcp") => HttpResponse::error(&ServiceError::new(
+            405,
+            "METHOD_NOT_ALLOWED",
+            "Use POST /mcp for MCP Streamable HTTP JSON-RPC requests",
+            false,
+        )),
         ("GET", p) if p.starts_with("/api/v1/commands/") => {
             let cmd_id = &p["/api/v1/commands/".len()..];
             if cmd_id.is_empty() || cmd_id.contains('/') {
@@ -342,13 +358,39 @@ fn handle_resume(body: &[u8], service: &ActuatorService) -> HttpResponse {
     }
 }
 
-fn handle_observe(body: &[u8], service: &ActuatorService) -> HttpResponse {
+fn handle_observe(body: &[u8], service: &ActuatorService, default_ocr_mode: &str) -> HttpResponse {
     let map = match parse_optional_json_object(body) {
         Ok(m) => m,
         Err(r) => return r,
     };
-    let ocr_mode = map.get("ocr_mode").and_then(JsonValue::as_str);
-    match service.observe(ocr_mode) {
+    let ocr_mode = map
+        .get("ocr_mode")
+        .and_then(JsonValue::as_str)
+        .unwrap_or(default_ocr_mode)
+        .to_string();
+    let roi = if let Some(roi_obj) = map.get("roi").and_then(JsonValue::as_object) {
+        match parse_region(roi_obj) {
+            Ok(r) => Some(r),
+            Err(e) => return HttpResponse::error(&e),
+        }
+    } else {
+        None
+    };
+    let max_width = map
+        .get("max_width")
+        .and_then(JsonValue::as_u64)
+        .filter(|&w| w > 0)
+        .map(|w| u32::try_from(w).unwrap_or(u32::MAX));
+    let include_image_base64 = map
+        .get("include_image_base64")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    match service.observe_with_options(ObserveOptions {
+        ocr_mode,
+        roi,
+        max_width,
+        include_image_base64,
+    }) {
         Ok(obs) => HttpResponse::json(200, observation_to_json(&obs)),
         Err(e) => HttpResponse::error(&e),
     }
@@ -420,7 +462,7 @@ fn handle_command(body: &[u8], service: &ActuatorService) -> HttpResponse {
     }
 }
 
-fn parse_action_step(val: &JsonValue) -> Result<ActionStep, String> {
+pub(crate) fn parse_action_step(val: &JsonValue) -> Result<ActionStep, String> {
     let obj = val.as_object().ok_or("Each action must be an object")?;
     let step_type = obj
         .get("type")
@@ -510,10 +552,12 @@ fn parse_action_step(val: &JsonValue) -> Result<ActionStep, String> {
 fn write_response(writer: &mut TcpStream, resp: HttpResponse) -> Result<(), String> {
     let reason = match resp.status {
         200 => "OK",
+        202 => "Accepted",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        405 => "Method Not Allowed",
         409 => "Conflict",
         413 => "Payload Too Large",
         503 => "Service Unavailable",
@@ -533,7 +577,7 @@ fn write_response(writer: &mut TcpStream, resp: HttpResponse) -> Result<(), Stri
     writer.flush().map_err(|e| e.to_string())
 }
 
-fn lease_to_json(lease: &Lease) -> String {
+pub(crate) fn lease_to_json(lease: &Lease) -> String {
     format!(
         "{{\"lease_id\":\"{}\",\"holder_id\":\"{}\",\"expires_at_ms\":{}}}",
         json_escape(&lease.lease_id),
@@ -542,7 +586,7 @@ fn lease_to_json(lease: &Lease) -> String {
     )
 }
 
-fn device_info_to_json(info: &DeviceInfo) -> String {
+pub(crate) fn device_info_to_json(info: &DeviceInfo) -> String {
     let models = info
         .ocr_models_installed
         .iter()
@@ -567,7 +611,7 @@ fn device_info_to_json(info: &DeviceInfo) -> String {
     )
 }
 
-fn device_status_to_json(st: &DeviceStatus) -> String {
+pub(crate) fn device_status_to_json(st: &DeviceStatus) -> String {
     let reason = match &st.safety_lock_reason {
         Some(r) => format!("\"{}\"", json_escape(r)),
         None => "null".into(),
@@ -598,7 +642,7 @@ fn device_status_to_json(st: &DeviceStatus) -> String {
     )
 }
 
-fn observation_to_json(obs: &ObservationResult) -> String {
+pub(crate) fn observation_to_json(obs: &ObservationResult) -> String {
     let words = obs
         .ocr_words
         .iter()
@@ -619,14 +663,28 @@ fn observation_to_json(obs: &ObservationResult) -> String {
         Some(d) => format!("\"{}\"", json_escape(d)),
         None => "null".into(),
     };
+    let roi_json = match obs.roi {
+        Some(r) => format!(
+            "{{\"x\":{},\"y\":{},\"width\":{},\"height\":{}}}",
+            r.x, r.y, r.width, r.height
+        ),
+        None => "null".into(),
+    };
+    let img_b64_field = match &obs.image_base64 {
+        Some(b) => format!(",\"image_base64\":\"{}\"", json_escape(b)),
+        None => String::new(),
+    };
     format!(
-        "{{\"observation_id\":\"{}\",\"frame_id\":{},\"screen_generation\":{},\"captured_at_ms\":{},\"width\":{},\"height\":{},\"image_id\":\"{}\",\"capture_status\":\"{}\",\"changed_ratio\":{:.6},\"stable\":{},\"ocr_status\":\"{}\",\"ocr_engine\":\"{}\",\"ocr_detail\":{},\"ocr_words\":[{}]}}",
+        "{{\"observation_id\":\"{}\",\"frame_id\":{},\"screen_generation\":{},\"captured_at_ms\":{},\"width\":{},\"height\":{},\"output_width\":{},\"output_height\":{},\"roi\":{},\"image_id\":\"{}\",\"capture_status\":\"{}\",\"changed_ratio\":{:.6},\"stable\":{},\"ocr_status\":\"{}\",\"ocr_engine\":\"{}\",\"ocr_detail\":{},\"ocr_words\":[{}]{}}}",
         json_escape(&obs.observation_id),
         obs.frame_id,
         obs.screen_generation,
         obs.captured_at_ms,
         obs.width,
         obs.height,
+        obs.output_width,
+        obs.output_height,
+        roi_json,
         json_escape(&obs.image_id),
         json_escape(&obs.capture_status),
         obs.changed_ratio,
@@ -634,11 +692,12 @@ fn observation_to_json(obs: &ObservationResult) -> String {
         json_escape(&obs.ocr_status),
         json_escape(&obs.ocr_engine),
         detail,
-        words
+        words,
+        img_b64_field
     )
 }
 
-fn command_record_to_json(rec: &CommandRecord) -> String {
+pub(crate) fn command_record_to_json(rec: &CommandRecord) -> String {
     let opt_str = |s: &Option<String>| match s {
         Some(v) => format!("\"{}\"", json_escape(v)),
         None => "null".into(),

@@ -1,5 +1,6 @@
 pub mod actuator;
 pub mod actuator_http;
+pub mod actuator_mcp;
 pub mod agent;
 pub mod capture;
 pub mod execution;

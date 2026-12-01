@@ -89,7 +89,7 @@ def create_chat_model(
     base_url: str = DEFAULT_LLM_BASE_URL,
     api_key: str | None = None,
     model: str = "gpt-oss-120b",
-    max_tokens: int = 1536,
+    max_tokens: int = 2048,
 ) -> ChatOpenAI:
     """Create a ChatOpenAI instance using SecretStr so keys are never leaked."""
     token = api_key if api_key is not None else load_api_key()

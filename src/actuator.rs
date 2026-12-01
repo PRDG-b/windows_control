@@ -5,6 +5,7 @@ use crate::execution::InputGuard;
 use crate::helper;
 use crate::hid::HidController;
 use crate::ocr::{self, TextBox};
+use image::imageops::{crop_imm, resize, FilterType};
 use image::{ImageFormat, Rgb, RgbImage};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
@@ -86,6 +87,33 @@ pub struct DeviceStatus {
     pub ocr_models_installed: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Region {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+}
+
+#[derive(Debug, Clone)]
+pub struct ObserveOptions {
+    pub ocr_mode: String,
+    pub roi: Option<Region>,
+    pub max_width: Option<u32>,
+    pub include_image_base64: bool,
+}
+
+impl Default for ObserveOptions {
+    fn default() -> Self {
+        Self {
+            ocr_mode: "none".into(),
+            roi: None,
+            max_width: None,
+            include_image_base64: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ObservationResult {
     pub observation_id: String,
@@ -94,7 +122,11 @@ pub struct ObservationResult {
     pub captured_at_ms: u64,
     pub width: u16,
     pub height: u16,
+    pub output_width: u16,
+    pub output_height: u16,
+    pub roi: Option<Region>,
     pub image_id: String,
+    pub image_base64: Option<String>,
     pub capture_status: String,
     pub changed_ratio: f64,
     pub stable: bool,
@@ -647,6 +679,27 @@ impl ServiceState {
     }
 
     fn capture_internal(&mut self, ocr_mode: &str) -> Result<ObservationResult, ServiceError> {
+        let opts = ObserveOptions {
+            ocr_mode: ocr_mode.to_string(),
+            ..ObserveOptions::default()
+        };
+        self.capture_internal_with_options(&opts)
+    }
+
+    fn capture_internal_with_options(
+        &mut self,
+        opts: &ObserveOptions,
+    ) -> Result<ObservationResult, ServiceError> {
+        if let Some(roi) = opts.roi {
+            if roi.width == 0 || roi.height == 0 {
+                return Err(ServiceError::new(
+                    400,
+                    "VALIDATION_ERROR",
+                    "ROI width and height must be positive",
+                    false,
+                ));
+            }
+        }
         let frame = match self.screen.capture_frame() {
             Ok(f) => f,
             Err(err) => {
@@ -672,6 +725,98 @@ impl ServiceState {
         self.screen_width = frame.width;
         self.screen_height = frame.height;
         self.capture_status = "ready".into();
+
+        if let Some(roi) = opts.roi {
+            if u32::from(roi.x) + u32::from(roi.width) > u32::from(frame.width)
+                || u32::from(roi.y) + u32::from(roi.height) > u32::from(frame.height)
+            {
+                return Err(ServiceError::new(
+                    400,
+                    "VALIDATION_ERROR",
+                    format!(
+                        "ROI ({},{},{}x{}) outside screen {}x{}",
+                        roi.x, roi.y, roi.width, roi.height, frame.width, frame.height
+                    ),
+                    false,
+                ));
+            }
+        }
+
+        let cropped_rgb = opts.roi.map(|roi| {
+            crop_imm(
+                &frame.rgb,
+                u32::from(roi.x),
+                u32::from(roi.y),
+                u32::from(roi.width),
+                u32::from(roi.height),
+            )
+            .to_image()
+        });
+
+        let mut ocr_res = if opts.ocr_mode == "none" {
+            self.screen
+                .run_ocr(&[], "none")
+                .map_err(|e| ServiceError::new(400, "OCR_ERROR", e, false))?
+        } else if let Some(crop) = &cropped_rgb {
+            let roi_jpeg = encode_rgb_jpeg(crop)
+                .map_err(|e| ServiceError::new(500, "INTERNAL_ERROR", e, false))?;
+            self.screen
+                .run_ocr(&roi_jpeg, &opts.ocr_mode)
+                .map_err(|e| ServiceError::new(400, "OCR_ERROR", e, false))?
+        } else {
+            self.screen
+                .run_ocr(&frame.jpeg_bytes, &opts.ocr_mode)
+                .map_err(|e| ServiceError::new(400, "OCR_ERROR", e, false))?
+        };
+        if let Some(roi) = opts.roi {
+            for b in &mut ocr_res.words {
+                b.x = b.x.saturating_add(roi.x);
+                b.y = b.y.saturating_add(roi.y);
+            }
+        }
+
+        let (output_width, output_height, image_base64) = {
+            let base_ref: &RgbImage = cropped_rgb.as_ref().unwrap_or(&frame.rgb);
+            let need_resize = opts
+                .max_width
+                .is_some_and(|mw| mw > 0 && base_ref.width() > mw);
+            if need_resize {
+                let max_w = opts.max_width.unwrap();
+                let new_h = ((u64::from(base_ref.height()) * u64::from(max_w))
+                    / u64::from(base_ref.width()))
+                .max(1) as u32;
+                let resized = resize(base_ref, max_w, new_h, FilterType::Triangle);
+                let out_w = u16::try_from(resized.width()).unwrap_or(u16::MAX);
+                let out_h = u16::try_from(resized.height()).unwrap_or(u16::MAX);
+                let b64 = if opts.include_image_base64 {
+                    let bytes = encode_rgb_jpeg(&resized)
+                        .map_err(|e| ServiceError::new(500, "INTERNAL_ERROR", e, false))?;
+                    Some(base64_encode(&bytes))
+                } else {
+                    None
+                };
+                (out_w, out_h, b64)
+            } else if let Some(crop) = &cropped_rgb {
+                let out_w = u16::try_from(crop.width()).unwrap_or(u16::MAX);
+                let out_h = u16::try_from(crop.height()).unwrap_or(u16::MAX);
+                let b64 = if opts.include_image_base64 {
+                    let bytes = encode_rgb_jpeg(crop)
+                        .map_err(|e| ServiceError::new(500, "INTERNAL_ERROR", e, false))?;
+                    Some(base64_encode(&bytes))
+                } else {
+                    None
+                };
+                (out_w, out_h, b64)
+            } else {
+                let b64 = if opts.include_image_base64 {
+                    Some(base64_encode(&frame.jpeg_bytes))
+                } else {
+                    None
+                };
+                (frame.width, frame.height, b64)
+            }
+        };
+
         self.frame_counter += 1;
         let frame_id = self.frame_counter;
         let changed_ratio = match &self.last_rgb {
@@ -681,10 +826,6 @@ impl ServiceState {
         self.last_rgb = Some(frame.rgb.clone());
         let image_id = format!("img-{frame_id}");
         let observation_id = format!("obs-{frame_id}");
-        let ocr_res = self
-            .screen
-            .run_ocr(&frame.jpeg_bytes, ocr_mode)
-            .map_err(|e| ServiceError::new(400, "OCR_ERROR", e, false))?;
         self.push_image(image_id.clone(), frame.jpeg_bytes);
         Ok(ObservationResult {
             observation_id,
@@ -693,7 +834,11 @@ impl ServiceState {
             captured_at_ms: frame.captured_at_ms,
             width: frame.width,
             height: frame.height,
+            output_width,
+            output_height,
+            roi: opts.roi,
             image_id,
+            image_base64,
             capture_status: self.capture_status.clone(),
             changed_ratio,
             stable: changed_ratio < 0.005,
@@ -952,12 +1097,21 @@ impl ActuatorService {
     }
 
     pub fn observe(&self, ocr_mode: Option<&str>) -> Result<ObservationResult, ServiceError> {
+        self.observe_with_options(ObserveOptions {
+            ocr_mode: ocr_mode.unwrap_or("none").to_string(),
+            ..ObserveOptions::default()
+        })
+    }
+
+    pub fn observe_with_options(
+        &self,
+        opts: ObserveOptions,
+    ) -> Result<ObservationResult, ServiceError> {
         let mut guard = self
             .state
             .lock()
             .map_err(|_| ServiceError::new(500, "INTERNAL_ERROR", "State lock poisoned", false))?;
-        let mode = ocr_mode.unwrap_or("none");
-        guard.capture_internal(mode)
+        guard.capture_internal_with_options(&opts)
     }
 
     pub fn execute_command(&self, req: CommandRequest) -> Result<CommandRecord, ServiceError> {
@@ -1327,4 +1481,50 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
         hash = hash.wrapping_mul(0x100000001b3);
     }
     hash
+}
+
+fn encode_rgb_jpeg(img: &RgbImage) -> Result<Vec<u8>, String> {
+    let mut jpeg = Vec::new();
+    img.write_to(&mut Cursor::new(&mut jpeg), ImageFormat::Jpeg)
+        .map_err(|e| format!("JPEG encode failed: {e}"))?;
+    Ok(jpeg)
+}
+
+pub fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_matches_rfc4648_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foob"), "Zm9vYg==");
+        assert_eq!(base64_encode(b"fooba"), "Zm9vYmE=");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
 }

@@ -1,10 +1,11 @@
 # windows_control 프로젝트 규칙 및 현재 단계 (`GEMINI.md`)
 
-> 최종 갱신: 2026-11-30 | 기준 설계서: [docs/rpi_actuator_design.md](docs/rpi_actuator_design.md) (`RPI-ACT-SDD-001` v1.0)
+> 최종 갱신: 2026-12-01 | 기준 설계서: [docs/rpi_actuator_design.md](docs/rpi_actuator_design.md) (`RPI-ACT-SDD-001` v1.0) | 현황 추적: [STATUS.md](STATUS.md)
 
 ## 1. 문서 기준 및 우선순위
 
 - **최우선 설계 기준**: [docs/rpi_actuator_design.md](docs/rpi_actuator_design.md) (`RPI-ACT-SDD-001` v1.0, 독립형 PC/HMI 제어 장치 개발 설계서).
+- **현황 및 진행 추적**: 프로젝트의 현재 단계(초기 구축 단계), 구현·미구현 현황, 검증 증적, 다음 개발 Step은 [STATUS.md](STATUS.md)에서 관리한다.
 - **문서 규범 구분**: 설계서 내 항목은 **확정**(사용자 선택 요구사항), **권장**(검증 후 채택할 구현 상세), **검증**(실물·라이선스 확인 필요)으로 구분한다. `권장`·`검증` 항목을 사전 실증 없이 `확정` 사양처럼 간주하거나 구현을 단정하지 않는다. 설계서는 구현 및 시험 계획이며 실제 시험 성적서가 아니다.
 - **기존 문서와의 관계**: `docs/2026-11-18-agent-design.md`, `docs/2026-11-13-feasibility.md`, `docs/exploration.md`, `docs/offline-validation.md` 등은 과거 분석·실험 기록으로 보존하되, 설계 방향·범위·규칙이 충돌할 경우 `docs/rpi_actuator_design.md`를 우선한다.
 
@@ -82,6 +83,7 @@
   - 개발 중 생성하는 Python 및 기타 임시·보조 스크립트는 반드시 현재 프로젝트 디렉터리 내부에 작성하고, 용도가 다하면 즉시 삭제한다.
   - 로컬 검증: 작업 전후 `cargo fmt --check`, `cargo check --offline`, `cargo test --offline`, `git diff --check`를 확인한다(향후 CI 게이트 기준 `clippy` 및 의존성·취약점 검사 포함).
   - 실장비 검증 사이클: `소스 수정 → 빌드/실행(cargo run --offline) → 재캡처(recapture) → 새 관측 근거로 상태 재정의`. 프로세스 종료 코드나 입력 전송 완료만으로 성공을 선언하지 않는다.
+  - **개발 Step 상태 기록 및 보고 (`STATUS.md`)**: 매 개발 Step을 마칠 때마다 프로젝트 현재 상태·구현/미구현 현황·검증 증적(`MOCK`/`REPLAY`/`REAL`, `commit_sha`, 직접 지시 vs 에이전트 자율 판단 구분)·다음 Step을 [STATUS.md](STATUS.md)에 업데이트한 뒤 사용자에게 보고한다.
 - **설계 변경 추적**: 설계를 변경할 때는 요구사항 ID, 영향 모듈, 시험 케이스, 변경 이유를 함께 기록한다.
 
 ## 6. 테스트 증적·필수 라벨 및 성능 기준
