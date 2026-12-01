@@ -857,7 +857,7 @@ def build_mcp_workflow(
         if state["allow_hid"]:
             lease_res = mcp_client.call_tool(
                 "manage_lease",
-                {"action": "acquire", "holder_id": state["holder_id"], "ttl_seconds": 300},
+                {"action": "acquire", "holder_id": state["holder_id"], "ttl_seconds": 900},
             )
             lease_obj = lease_res.text_data.get("lease") or {}
             lease_id = lease_obj.get("lease_id")
@@ -958,8 +958,20 @@ def build_mcp_workflow(
             "4. If allow_hid is false, NEVER call HID tools (mouse_*, keyboard_*, wait, execute_actions); only read-only tools (recognize_text, capture_region) or finish_task/abort_task.\n"
             "5. Never retry if last_execution_status is 'UNKNOWN'.\n"
             "6. Always check step_count and history first: if a prior 'act' step already performed the requested action and the latest observation/image/OCR shows the expected postcondition, call finish_task immediately.\n"
+            "7. Do NOT call recognize_text again when latest_ocr is already populated (non-null) since the last HID action; use the coordinates already in latest_ocr. Ignore non-blocking browser corner bubbles (such as translate popups) when the main target UI is clearly visible and unobstructed.\n"
+            "8. Always inspect executed_actions_log (full history of all 'act' steps, never truncated): NEVER repeat an action that already succeeded, and once RUN was clicked, COMPLETED was observed, and Ctrl+W returned to a clean desktop, call finish_task immediately without extra clicks.\n"
         )
         obs = state.get("latest_observation") or {}
+        executed_actions_log = [
+            {
+                "step": i + 1,
+                "tool": e.get("tool"),
+                "args": e.get("args"),
+                "execution_status": e.get("execution_status"),
+                "changed_ratio": e.get("changed_ratio"),
+            }
+            for i, e in enumerate(h for h in state["history"] if h.get("phase") == "act")
+        ]
         context_payload = {
             "goal": state["goal"],
             "allow_hid": state["allow_hid"],
@@ -995,6 +1007,7 @@ def build_mcp_workflow(
             }
             if state.get("latest_region_b64")
             else None,
+            "executed_actions_log": executed_actions_log,
             "history": state["history"][-8:],
         }
 
@@ -1160,6 +1173,31 @@ def build_mcp_workflow(
                 history.append({"phase": "mcp_read", "tool": tool_name, "result": res.text_data})
             update["history"] = history
             return update
+
+        # HID tool: renew lease first so long multi-step Vision sessions do not expire mid-task
+        if state.get("lease_id"):
+            renew_res = mcp_client.call_tool(
+                "manage_lease",
+                {"action": "renew", "lease_id": state["lease_id"], "ttl_seconds": 900},
+            )
+            if renew_res.is_error:
+                history.append(
+                    {
+                        "phase": "lease_renew_error",
+                        "tool": tool_name,
+                        "detail": renew_res.text_data,
+                    }
+                )
+                return {
+                    "step_count": state["step_count"] + 1,
+                    "hid_step_count": state["hid_step_count"] + 1,
+                    "last_execution_status": "FAILED",
+                    "need_reobserve": False,
+                    "halted": True,
+                    "task_success": False,
+                    "final_reason": f"Lease renew failed before '{tool_name}': {renew_res.raw_text}",
+                    "history": history,
+                }
 
         # HID tool: safely inject runtime lease_id, expected_screen_generation, command_id
         cmd_id = str(uuid.uuid4())

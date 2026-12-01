@@ -193,6 +193,11 @@ class InMemoryMockActuatorClient:
                 "expires_at_ms": int(time.time() * 1000) + ttl_seconds * 1000,
             }
             return {"status": "active", "lease": copy.deepcopy(self.active_lease)}
+        if action == "renew":
+            if not self.active_lease or self.active_lease["lease_id"] != lease_id:
+                raise ActuatorApiError(409, "LEASE_CONFLICT", "Lease mismatch")
+            self.active_lease["expires_at_ms"] = int(time.time() * 1000) + ttl_seconds * 1000
+            return {"status": "active", "lease": copy.deepcopy(self.active_lease)}
         if action == "release":
             if not self.active_lease or self.active_lease["lease_id"] != lease_id:
                 raise ActuatorApiError(409, "LEASE_CONFLICT", "Lease mismatch")

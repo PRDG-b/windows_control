@@ -117,7 +117,7 @@ def test_mcp_allowed_hid_full_cycle_and_lease_release() -> None:
     assert res["task_success"] is True
     assert res["hid_step_count"] == 1
     assert len(mcp.backend.hid_commands_executed) == 1
-    assert mcp.backend.lease_history == ["acquire", "release"]
+    assert mcp.backend.lease_history == ["acquire", "renew", "release"]
     assert mcp.backend.active_lease is None
     phases = [e["phase"] for e in res["history"]]
     assert phases == ["bootstrap", "lease_acquired", "observe", "act", "reobserve", "lease_released"]
